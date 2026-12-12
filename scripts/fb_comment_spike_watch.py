@@ -38,6 +38,19 @@ Volitelné:
                               příspěvku (výchozí 12). Řídí, kolikrát se
                               ozve jeden příspěvek; práh řídí, které
                               příspěvky se hlásí.
+    FOLLOWUP_FACTOR         - během cooldownu se příspěvek ozve znovu, když
+                              počet komentářů vzroste na tolikanásobek počtu
+                              při posledním hlášení (výchozí 1.5, 0 = vypnuto)
+                              a přírůstek v okně je aspoň DELTA_THRESHOLD
+    FOLLOWUP_MIN_ADD        - a zároveň aspoň o tolik komentářů víc (výchozí 50)
+    MILESTONE_STEP          - během cooldownu se ozve i při překročení další
+                              násobku tohoto počtu komentářů (výchozí 100,
+                              tj. 100, 200, 300…; 0 = vypnuto)
+    MILESTONE_MIN_DELTA     - milník se hlásí, jen když je přírůstek v okně
+                              aspoň tolik (výchozí 20) — doznívající diskuze
+                              bez pohybu se tak nehlásí
+    FOLLOWUP_GAP_HOURS      - nejkratší odstup mezi dvěma hlášeními téhož
+                              příspěvku u pokračování a milníků (výchozí 3)
     LOOKBACK_DAYS           - kolik dní zpět hledat příspěvky (výchozí 7)
     QUIET_HOURS             - noční klid ve tvaru "22-7" (výchozí), prázdná
                               hodnota = vypnuto. V klidu se dál měří, jen se
@@ -358,6 +371,68 @@ def send_spike_notification(sinks, post, delta, comment_count, elapsed):
     return deliver(sinks, text)
 
 
+def followup_kind(entry, comment_count, delta, now, cfg):
+    """Má se příspěvek ozvat znovu, ještě než skončí cooldown?
+
+    Cooldown drží jeden příspěvek od opakovaných hlášení, jenže prudká diskuze
+    pak za dvanáct hodin naroste z 47 na 261 komentářů a nikdo se nedozví nic.
+    Proto se po delším odstupu (FOLLOWUP_GAP_HOURS) ozve i pokračování:
+
+    - "growth": počet komentářů vzrostl na FOLLOWUP_FACTOR-násobek počtu
+      z posledního hlášení (a aspoň o FOLLOWUP_MIN_ADD) a přírůstek v okně je
+      pořád aspoň DELTA_THRESHOLD, tedy diskuze nadále hoří.
+    - "milestone": počet překročil další násobek MILESTONE_STEP (100, 200…)
+      a přírůstek v okně je aspoň MILESTONE_MIN_DELTA, tedy se ještě hýbe.
+
+    Vrací "growth", "milestone" nebo None. Bez uloženého počtu z posledního
+    hlášení (starý stav) nemá z čeho počítat a mlčí.
+    """
+    last_ts = entry.get("last_alert_ts")
+    last_count = entry.get("last_alert_count")
+    if not last_ts or last_count is None:
+        return None
+    if now - last_ts < cfg["gap_hours"] * 3600:
+        return None
+
+    factor = cfg["factor"]
+    if (
+        factor > 0
+        and delta >= cfg["threshold"]
+        and comment_count >= max(factor * last_count, last_count + cfg["min_add"])
+    ):
+        return "growth"
+
+    step = cfg["milestone_step"]
+    if (
+        step > 0
+        and delta >= cfg["milestone_min_delta"]
+        and comment_count // step > last_count // step
+    ):
+        return "milestone"
+    return None
+
+
+def send_followup_notification(
+    sinks, kind, post, delta, comment_count, last_count, elapsed, step=100
+):
+    """Pokračování diskuze po předchozím hlášení (viz followup_kind)."""
+    komentaru = plural(delta, "komentář", "komentáře", "komentářů")
+    if kind == "milestone":
+        step_count = comment_count // step * step
+        headline = (
+            f"📈 Diskuze u příspěvku překročila {step_count} komentářů "
+            f"(aktuálně {comment_count}, od posledního hlášení z {last_count}; "
+            f"za {format_span(elapsed)} přibylo {delta} {komentaru})."
+        )
+    else:
+        headline = (
+            f"🔥 Diskuze u příspěvku pokračuje: od posledního hlášení "
+            f"z {last_count} na {comment_count} komentářů "
+            f"(za {format_span(elapsed)} přibylo {delta} {komentaru})."
+        )
+    return deliver(sinks, compose(headline, post))
+
+
 def webhook_json(url, payload, name):
     """Pošle JSON na webhook. Vrací True při úspěchu, jinak zaloguje důvod."""
     try:
@@ -484,6 +559,14 @@ def main():
     escalation_factor = float(env("NIGHT_ESCALATION_FACTOR", "3"))
     # 0 = v noci nikdy nerušit, ani při sebevětším náporu.
     escalation_at = threshold * escalation_factor if escalation_factor > 0 else None
+    followup_cfg = {
+        "threshold": threshold,
+        "factor": float(env("FOLLOWUP_FACTOR", "1.5")),
+        "min_add": int(env("FOLLOWUP_MIN_ADD", "50")),
+        "milestone_step": int(env("MILESTONE_STEP", "100")),
+        "milestone_min_delta": int(env("MILESTONE_MIN_DELTA", "20")),
+        "gap_hours": float(env("FOLLOWUP_GAP_HOURS", "3")),
+    }
 
     sinks = build_sinks()
 
@@ -538,6 +621,7 @@ def main():
                 entry.pop("pending_count", None)
                 entry.pop("pending_elapsed", None)
                 entry["last_alert_ts"] = now
+                entry["last_alert_count"] = comment_count
                 sent += 1
             else:
                 failed += 1
@@ -549,15 +633,21 @@ def main():
         base_count, base_ts = base
         delta = comment_count - base_count
         elapsed = max(now - base_ts, 60)
-        if delta <= required_delta(threshold, elapsed, window_seconds):
-            continue
 
         # Prudká diskuze hoří klidně dva dny. S krátkým cooldownem se týž
         # příspěvek hlásí pořád dokola — v ostrém provozu vyšlo 135 notifikací
         # na 36 příspěvků, jeden se ozval 22× za tři dny. Proto je cooldown
-        # výrazně delší než okno měření.
+        # výrazně delší než okno měření. Aby diskuze, která za cooldown
+        # naroste několikanásobně, nezmizela, ozve se uvnitř něj i pokračování
+        # a milníky (viz followup_kind).
         last_alert = entry.get("last_alert_ts", 0)
-        if now - last_alert < cooldown_hours * 3600:
+        cooled_down = now - last_alert >= cooldown_hours * 3600
+        kind = None
+        if cooled_down and delta > required_delta(threshold, elapsed, window_seconds):
+            kind = "spike"
+        else:
+            kind = followup_kind(entry, comment_count, delta, now, followup_cfg)
+        if kind is None:
             continue
 
         if quiet:
@@ -569,6 +659,7 @@ def main():
                 )
                 if ok:
                     entry["last_alert_ts"] = now
+                    entry["last_alert_count"] = comment_count
                     # Ráno už není co dohlašovat, tohle bylo ohlášeno hned.
                     entry.pop("pending_delta", None)
                     entry.pop("pending_count", None)
@@ -585,11 +676,19 @@ def main():
                 entry["pending_elapsed"] = elapsed
             continue
 
-        ok = send_spike_notification(
-            sinks, post, delta, comment_count, elapsed
-        )
+        if kind == "spike":
+            ok = send_spike_notification(
+                sinks, post, delta, comment_count, elapsed
+            )
+        else:
+            ok = send_followup_notification(
+                sinks, kind, post, delta, comment_count,
+                entry["last_alert_count"], elapsed,
+                followup_cfg["milestone_step"] or 100,
+            )
         if ok:
             entry["last_alert_ts"] = now
+            entry["last_alert_count"] = comment_count
             sent += 1
         else:
             failed += 1

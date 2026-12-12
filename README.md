@@ -67,6 +67,20 @@ přibylo 150 za dopoledne, je událost.
 - **Cooldown.** Po notifikaci se u téhož příspěvku mlčí po dobu
   `COOLDOWN_HOURS` (výchozí 12 h), aby jedna vášnivá diskuze nehlásila
   pořád dokola. Je záměrně mnohem delší než okno měření — viz níž.
+- **Pokračování a milníky.** Cooldown by jinak zamlčel, že diskuze za půl dne
+  naroste z 47 na 261 komentářů. Proto se příspěvek ozve i uvnitř cooldownu,
+  nejdřív ale 3 h po posledním hlášení (`FOLLOWUP_GAP_HOURS`), a to když:
+  - **🔥 pokračuje:** počet komentářů vzrostl na 1,5× počtu z posledního
+    hlášení (`FOLLOWUP_FACTOR`, aspoň o `FOLLOWUP_MIN_ADD` = 50) a přírůstek
+    v okně je pořád aspoň na prahu (35), nebo
+  - **📈 milník:** počet překročil další stovku (`MILESTONE_STEP`: 100, 200,
+    300…) a v okně přibylo aspoň 20 komentářů (`MILESTONE_MIN_DELTA`).
+    Doznívající diskuze bez pohybu se tak nehlásí.
+
+  Počet z posledního hlášení se ukládá do stavu (`last_alert_count`); starší
+  záznamy bez něj pokračování nehlásí, dokud příspěvek neprojde běžným
+  hlášením. V nočním klidu platí stejná pravidla jako jinde (odložení na
+  ráno, eskalace od 3× prahu).
 - **Selhání kanálu** neshodí běh. Když neuspěje ani jeden, cooldown se
   nezapíše a příští běh to zkusí znovu, místo aby se spike tiše ztratil.
 - **Úklid.** Příspěvky, které vypadnou ze 7denního okna, se ze stavového
@@ -163,6 +177,11 @@ Volitelné proměnné prostředí:
 | `QUIET_HOURS` | `22-7` | noční klid, prázdná hodnota = vypnuto |
 | `TIMEZONE` | `Europe/Prague` | zóna, podle které se počítá noční klid |
 | `NIGHT_ESCALATION_FACTOR` | `3` | kolikanásobek prahu probudí i v noci (0 = nikdy) |
+| `FOLLOWUP_FACTOR` | `1.5` | v cooldownu se ozve znovu při růstu na tolikanásobek počtu z posledního hlášení (0 = vypnuto) |
+| `FOLLOWUP_MIN_ADD` | `50` | růst musí být zároveň aspoň o tolik komentářů |
+| `MILESTONE_STEP` | `100` | v cooldownu se ozve i při překročení dalšího násobku (0 = vypnuto) |
+| `MILESTONE_MIN_DELTA` | `20` | milník jen při přírůstku v okně aspoň tolik |
+| `FOLLOWUP_GAP_HOURS` | `3` | nejkratší odstup mezi dvěma hlášeními téhož příspěvku u pokračování a milníků |
 | `STATE_FILE` | `state/fb_spike_state.json` | cesta ke stavovému souboru |
 
 Nastavují se v workflow v sekci `env:` u kroku „Spustit sledování spiků".
@@ -200,6 +219,13 @@ Simulace nad naměřenými daty (21 dní):
 
 Práh tedy řídí, **které** příspěvky se hlásí; cooldown, **kolikrát** se
 ozve každý z nich. Nastavené 35 / 12 h vychází na ~1,4 zprávy denně.
+
+Samotný cooldown má ale slepé místo: u příspěvků „Reportáž Ivany Svobodové…"
+a „Tady na spodním konci osady…" se skript ozval při 28 a 47 komentářích a pak
+mlčel, zatímco diskuze dorostla na 373 a 261. Proto přibylo pokračování
+a milníky (viz výše). Simulace nad týdnem dat (10.–12. 12., bez nočního
+klidu): hlášení u těchto dvou příspěvků při 28 → 169 → 257 a 47 → 98 → 158 → 200;
+celkem ~5,9 zprávy denně místo 2,1.
 
 ### Proč zrovna 2 hodiny
 

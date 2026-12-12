@@ -67,7 +67,9 @@ def run(posts, state, slack_fails=False, defaults=False, **env):
     with open(path, "w") as f:
         json.dump(state, f)
 
-    for k in ("WINDOW_HOURS", "DELTA_THRESHOLD", "COOLDOWN_HOURS"):
+    for k in ("WINDOW_HOURS", "DELTA_THRESHOLD", "COOLDOWN_HOURS",
+              "FOLLOWUP_FACTOR", "FOLLOWUP_MIN_ADD", "MILESTONE_STEP",
+              "MILESTONE_MIN_DELTA", "FOLLOWUP_GAP_HOURS"):
         os.environ.pop(k, None)
     os.environ.update(
         FB_PAGE_ID="1",
@@ -725,5 +727,103 @@ assert "facebook.com/tydenikrespekt/posts/1479160514249563" in sent[0], sent[0]
 assert "1465630938935854" not in sent[0], sent[0]
 print("OK: zpráva nese odkaz se jménem stránky")
 print("   zpráva:", sent[0].split("\n")[-1])
+
+print("\nVšechny testy prošly.")
+
+# ==================== POKRAČOVÁNÍ A MILNÍKY ====================
+print("\n--- pokračování a milníky v cooldownu ---")
+
+D = dict(defaults=True, QUIET_HOURS="")
+
+
+def alerted(ago_h, count, *pairs):
+    st = samples(*pairs)
+    st["last_alert_ts"] = NOW - ago_h * H
+    st["last_alert_count"] = count
+    return st
+
+
+# první hlášení si pamatuje počet, od kterého se pak počítá růst
+sent, state = run([post("A", 40)], {"A": samples((3, 0), (2, 0), (1, 12))}, **D)
+assert len(sent) == 1, sent
+assert state["A"]["last_alert_count"] == 40, state
+print("OK: hlášení uloží počet komentářů")
+
+# ×1,5: 47 -> 150 (>= max(70,5; 97)), přírůstek v okně 40 >= 35, odstup 4 h
+sent, state = run([post("A", 150)], {"A": alerted(4, 47, (4, 100), (3, 110))}, **D)
+assert len(sent) == 1, sent
+assert "pokračuje" in sent[0] and "z 47 na 150" in sent[0], sent[0]
+assert state["A"]["last_alert_count"] == 150, state
+print("OK: růst ×1,5 se ozve i v cooldownu")
+print("   zpráva:", sent[0].split("\n")[0])
+
+# růst nedosáhl ×1,5 (165) ani milníku -> ticho
+sent, _ = run([post("A", 150)], {"A": alerted(4, 110, (4, 100), (3, 110))}, **D)
+assert sent == [], sent
+print("OK: pod ×1,5 mlčí")
+
+# dost komentářů, ale přírůstek v okně jen 10 (pod 35 i pod 20 u milníku) -> ticho
+sent, _ = run([post("A", 150)], {"A": alerted(4, 47, (4, 100), (3, 140))}, **D)
+assert sent == [], sent
+print("OK: růst ×1,5 bez přírůstku v okně mlčí")
+
+# odstup 2 h < 3 h -> ticho, i když by růst stačil
+sent, _ = run([post("A", 150)], {"A": alerted(2, 47, (4, 100), (3, 110))}, **D)
+assert sent == [], sent
+print("OK: před uplynutím odstupu 3 h mlčí")
+
+# milník: 180 -> 205 překročilo 200, přírůstek 25 >= 20 (růst by chtěl 35)
+sent, state = run([post("A", 205)], {"A": alerted(4, 180, (4, 170), (3, 180))}, **D)
+assert len(sent) == 1, sent
+assert "překročila 200" in sent[0] and "aktuálně 205" in sent[0], sent[0]
+assert state["A"]["last_alert_count"] == 205, state
+print("OK: milník 200 se ozve")
+print("   zpráva:", sent[0].split("\n")[0])
+
+# milník, ale doznívající diskuze (přírůstek 10 < 20) -> ticho
+sent, _ = run([post("A", 205)], {"A": alerted(4, 180, (4, 195), (3, 195))}, **D)
+assert sent == [], sent
+print("OK: milník bez pohybu v okně mlčí")
+
+# stejná stovka jako při minulém hlášení se nehlásí znovu
+sent, _ = run([post("A", 285)], {"A": alerted(4, 250, (4, 260), (3, 262))}, **D)
+assert sent == [], sent
+print("OK: milník se nehlásí dvakrát za sebou")
+
+# starý stav bez last_alert_count -> pokračování mlčí (není z čeho počítat)
+st = samples((4, 100), (3, 110))
+st["last_alert_ts"] = NOW - 4 * H
+sent, _ = run([post("A", 150)], {"A": st}, **D)
+assert sent == [], sent
+print("OK: starý stav bez počtu nehlásí pokračování")
+
+# vypnutí
+sent, _ = run([post("A", 150)], {"A": alerted(4, 47, (4, 100), (3, 110))},
+              FOLLOWUP_FACTOR="0", MILESTONE_STEP="0", **D)
+assert sent == [], sent
+print("OK: FOLLOWUP_FACTOR=0 a MILESTONE_STEP=0 pokračování vypnou")
+
+# selhání kanálů nezapíše nový počet ani čas
+st = alerted(4, 47, (4, 100), (3, 110))
+sent, state = run([post("A", 150)], {"A": st}, slack_fails=True, **D)
+assert state["A"]["last_alert_count"] == 47, state
+assert state["A"]["last_alert_ts"] == st["last_alert_ts"], state
+print("OK: selhání kanálu u pokračování nic nezapíše")
+
+# noc: malé pokračování se jen zapamatuje, ráno přijde souhrn
+sent, state = run([post("A", 150)], {"A": alerted(4, 47, (4, 100), (3, 110))},
+                  defaults=True, QUIET_HOURS="0-23")
+assert sent == [], sent
+assert state["A"].get("pending_delta") == 40, state
+print("OK: pokračování v nočním klidu se odloží")
+
+# ráno po souhrnu se zapíše počet, ať pokračování počítá od něj
+st = alerted(14, 47, (3, 100), (2, 110))
+st["pending_delta"] = 60
+st["pending_count"] = 130
+sent, state = run([post("A", 150)], {"A": st}, **D)
+assert len(sent) == 1 and "Přes noc" in sent[0], sent
+assert state["A"]["last_alert_count"] == 150, state
+print("OK: ranní souhrn uloží počet komentářů")
 
 print("\nVšechny testy prošly.")
